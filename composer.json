@@ -27,6 +27,9 @@
     "yiisoft/yii2": "~2.0.0",
     "xpbl4/yii2-assets": "*"
   },
+  "suggest": {
+    "xpbl4/yii2-date-widget": "Date and date range filters (DataColumnFilter::FILTER_DATE, FILTER_DATE_RANGE)"
+  },
   "autoload": {
     "psr-4": {
       "xpbl4\\grid\\": "src"

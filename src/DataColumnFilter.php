@@ -21,9 +21,9 @@ class DataColumnFilter
 	const FILTER_SELECT2_KARTIK = '\kartik\select2\Select2';
 
 	/**
-	 * @var string grid filter input type for [[\kartik\date\DatePicker]] widget
+	 * @var string grid filter input type for [[\xpbl4\date\DatePicker]] widget (xpbl4/yii2-date-widget)
 	 */
-	const FILTER_DATE = '\kartik\date\DatePicker';
+	const FILTER_DATE = '\xpbl4\date\DatePicker';
 
 	/**
 	 * @var string grid filter input type for [[\kartik\time\TimePicker]] widget
@@ -36,9 +36,9 @@ class DataColumnFilter
 	const FILTER_DATETIME = '\kartik\datetime\DateTimePicker';
 
 	/**
-	 * @var string grid filter input type for [[\kartik\daterange\DateRangePicker]] widget
+	 * @var string grid filter input type for [[\xpbl4\date\DateRangePicker]] widget (xpbl4/yii2-date-widget)
 	 */
-	const FILTER_DATE_RANGE = '\kartik\daterange\DateRangePicker';
+	const FILTER_DATE_RANGE = '\xpbl4\date\DateRangePicker';
 
 	/**
 	 * @var string grid filter input type for [[\kartik\range\RangeInput]] widget
