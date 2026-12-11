@@ -9,9 +9,16 @@
 namespace xpbl4\grid;
 
 use Yii;
+use yii\base\DynamicModel;
 use yii\base\InvalidConfigException;
+use yii\base\Model;
+use yii\data\DataProviderInterface;
 use yii\helpers\ArrayHelper;
 use yii\helpers\Html;
+use yii\helpers\Inflector;
+use yii\helpers\Json;
+use yii\helpers\Url;
+use xpbl4\grid\models\GridSetting;
 
 /**
  * The GridView widget is used to display data in a grid.
@@ -157,11 +164,57 @@ LAYOUT;
 	 * @var array the HTML attributes for the buttons container tag.
 	 * @see \yii\helpers\Html::renderTagAttributes() for details on how attributes are being rendered.
 	 */
-	public $toolbarLayout = '<div class="pull-left">{buttons}</div><div class="pull-right">{entries}</div>';
+	public $toolbarLayout = '<div class="pull-left">{buttons}</div><div class="pull-right form-inline">{reset} {columns} {entries}</div>';
+
+	/**
+	 * @var bool whether to remember the grid state in the session: the filters, the sort, the page and the page size.
+	 * When the page is opened without any of them (from the menu, for example), the remembered state is applied.
+	 * The state is kept per route and grid ID. The filters take part only when [[filterModel]] has a
+	 * `search($params)` method that returns the data provider: it is called again with the remembered filters.
+	 */
+	public $rememberState = false;
+
+	/**
+	 * @var bool whether to show the "Reset" icon button while there is a remembered state (see [[rememberState]]).
+	 */
+	public $resetButton = false;
+
+	/**
+	 * @var bool whether to show the "Columns" menu: the user hides, shows and reorders the data columns.
+	 * The menu posts the settings to the grid's own page; they are stored per user under the grid ID
+	 * ([[models\GridSetting]]).
+	 */
+	public $columnsMenu = false;
+
+	/**
+	 * @var array the grid state of the current request (see [[rememberState]]).
+	 */
+	private $_state = [];
+
+	/**
+	 * @var array the data columns for the "Columns" menu (`key`, `label`, `visible`), in the user's order.
+	 */
+	private $_menuColumns = [];
+
+	/**
+	 * @var string[] the keys of the data columns in the order of [[columns]] (the default order).
+	 */
+	private $_defaultOrder = [];
 
 	public function init()
 	{
+		static::registerTranslations();
+
 		parent::init();
+
+		if ($this->columnsMenu) {
+			$this->saveColumnSettings();
+			$this->applyColumnSettings();
+		}
+
+		if ($this->rememberState) {
+			$this->restoreState();
+		}
 
 		if (($pagination = $this->dataProvider->getPagination()) !== false) {
 			$min = min($this->pageSizeList);
@@ -173,13 +226,376 @@ LAYOUT;
 		}
 	}
 
+	/**
+	 * Registers the `xpbl4/grid` message category unless the application has configured it.
+	 */
+	public static function registerTranslations()
+	{
+		$i18n = Yii::$app->getI18n();
+		if (!isset($i18n->translations['xpbl4/grid'])) {
+			$i18n->translations['xpbl4/grid'] = [
+				'class' => \yii\i18n\PhpMessageSource::class,
+				'basePath' => '@xpbl4/grid/messages',
+			];
+		}
+	}
+
 	public function run()
 	{
 		$view = $this->getView();
 		$view->assetManager->bundles[\yii\grid\GridViewAsset::class] = false;
 		GridViewAsset::register($view);
 
+		if ($this->columnsMenu) {
+			GridColumnsAsset::register($view);
+			$options = Json::htmlEncode([
+				'param' => $this->columnsParam(),
+				'defaultOrder' => $this->_defaultOrder,
+			]);
+			$view->registerJs("jQuery('#{$this->options['id']}').gridColumnsMenu($options);");
+		}
+
 		parent::run();
+
+		// Saved after the grid has been rendered: a state that fails to render is not remembered
+		if ($this->rememberState && Yii::$app->getRequest()->getIsGet()) {
+			$params = $this->requestState();
+			if (!empty($params)) {
+				Yii::$app->getSession()->set($this->stateKey(), $params);
+			}
+		}
+	}
+
+	/**
+	 * @return string the session key of the grid state: the route and the grid ID.
+	 */
+	protected function stateKey()
+	{
+		$route = Yii::$app->controller !== null ? Yii::$app->controller->getRoute() : '';
+
+		return 'xpbl4-grid-state.' . $route . '.' . $this->options['id'];
+	}
+
+	/**
+	 * @return bool whether the filters take part in the remembered state: [[filterModel]] has `search($params)`.
+	 */
+	protected function hasSearch()
+	{
+		return $this->filterModel instanceof Model && method_exists($this->filterModel, 'search');
+	}
+
+	/**
+	 * @return string[] the names of the query parameters that make the grid state.
+	 */
+	protected function stateParams()
+	{
+		$names = [];
+		if ($this->hasSearch()) {
+			$names[] = $this->filterModel->formName();
+		}
+		if (($sort = $this->dataProvider->getSort()) !== false) {
+			$names[] = $sort->sortParam;
+		}
+		if (($pagination = $this->dataProvider->getPagination()) !== false) {
+			$names[] = $pagination->pageParam;
+			$names[] = $pagination->pageSizeParam;
+		}
+
+		return $names;
+	}
+
+	/**
+	 * @return array the grid state parameters of the current request.
+	 */
+	protected function requestState()
+	{
+		return array_intersect_key(Yii::$app->getRequest()->getQueryParams(), array_flip($this->stateParams()));
+	}
+
+	/**
+	 * Resets the remembered state on the "Reset" post, or applies it when the request has no state of its own.
+	 */
+	protected function restoreState()
+	{
+		if (!Yii::$app->has('session')) {
+			$this->rememberState = false;
+			return;
+		}
+
+		$request = Yii::$app->getRequest();
+		$session = Yii::$app->getSession();
+		if ($request->post($this->resetParam()) !== null) {
+			$session->remove($this->stateKey());
+			Yii::$app->getResponse()->redirect(Url::current(array_fill_keys($this->stateParams(), null)));
+			return;
+		}
+		if (!$request->getIsGet()) {
+			return;
+		}
+
+		$this->_state = $this->requestState();
+		if (!empty($this->_state)) {
+			return;
+		}
+
+		$state = $session->get($this->stateKey());
+		if (empty($state) || !is_array($state)) {
+			return;
+		}
+		$this->_state = $state;
+
+		$params = array_merge($request->getQueryParams(), $state);
+		if ($this->hasSearch() && isset($state[$this->filterModel->formName()])) {
+			$dataProvider = $this->filterModel->search($params);
+			if ($dataProvider instanceof DataProviderInterface) {
+				$this->dataProvider = $dataProvider;
+			}
+		}
+		if (($sort = $this->dataProvider->getSort()) !== false) {
+			$sort->params = $params;
+		}
+		if (($pagination = $this->dataProvider->getPagination()) !== false) {
+			$pagination->params = $params;
+		}
+	}
+
+	/**
+	 * @return string the name of the post parameter of the "Reset" icon button.
+	 */
+	protected function resetParam()
+	{
+		return $this->options['id'] . '-reset';
+	}
+
+	/**
+	 * @return string the name of the post parameter of the "Columns" menu.
+	 */
+	protected function columnsParam()
+	{
+		return $this->options['id'] . '-columns';
+	}
+
+	/**
+	 * Saves the column settings posted by the "Columns" menu and reloads the page.
+	 * The filters of the hidden columns are dropped from the page URL and the remembered state.
+	 */
+	protected function saveColumnSettings()
+	{
+		$data = Yii::$app->getRequest()->post($this->columnsParam());
+		if (!is_array($data)) {
+			return;
+		}
+
+		$model = new DynamicModel(['order' => [], 'hidden' => [], 'reset' => false]);
+		$model->addRule(['order', 'hidden'], 'each', ['rule' => ['string', 'max' => 128]])
+			->addRule('reset', 'boolean');
+
+		$drop = [];
+		if ($model->load($data, '') && $model->validate()) {
+			if ($model->reset) {
+				GridSetting::removeSettings($this->options['id']);
+			} else {
+				GridSetting::saveSettings($this->options['id'], [
+					'order' => array_values((array)$model->order),
+					'hidden' => array_values((array)$model->hidden),
+				]);
+			}
+
+			if ($this->filterModel instanceof Model && !empty($model->hidden)) {
+				$formName = $this->filterModel->formName();
+				$drop[$formName] = array_fill_keys((array)$model->hidden, null);
+
+				if ($this->rememberState && Yii::$app->has('session')) {
+					$session = Yii::$app->getSession();
+					$state = $session->get($this->stateKey());
+					if (is_array($state) && isset($state[$formName]) && is_array($state[$formName])) {
+						$state[$formName] = array_diff_key($state[$formName], $drop[$formName]);
+						$session->set($this->stateKey(), $state);
+					}
+				}
+			}
+		}
+
+		Yii::$app->getResponse()->redirect(Url::current($drop));
+	}
+
+	/**
+	 * Applies the user's column settings and prepares the "Columns" menu.
+	 *
+	 * Data columns with an attribute take part, keyed by the attribute; other columns (actions, checkboxes,
+	 * serial numbers) keep their places. A column the user hides gets `visible = false` and is removed like
+	 * any invisible column. Settings are stored under the grid ID; the default is [[columns]] itself.
+	 */
+	protected function applyColumnSettings()
+	{
+		$slots = [];
+		$keyed = [];
+		foreach ($this->columns as $i => $column) {
+			if (!$column instanceof \yii\grid\DataColumn || empty($column->attribute) || isset($keyed[$column->attribute])) {
+				continue;
+			}
+			$slots[] = $i;
+			$keyed[$column->attribute] = $column;
+		}
+		if (empty($keyed)) {
+			$this->columnsMenu = false;
+			return;
+		}
+		$this->_defaultOrder = array_map('strval', array_keys($keyed));
+
+		$settings = GridSetting::findSettings($this->options['id']) ?: [];
+		$order = [];
+		foreach ((array)ArrayHelper::getValue($settings, 'order', []) as $key) {
+			if (is_string($key) && isset($keyed[$key]) && !in_array($key, $order, true)) {
+				$order[] = $key;
+			}
+		}
+		foreach ($this->_defaultOrder as $key) {
+			if (!in_array($key, $order, true)) {
+				$order[] = $key;
+			}
+		}
+		$hidden = array_flip(array_filter((array)ArrayHelper::getValue($settings, 'hidden', []), 'is_string'));
+
+		$columns = $this->columns;
+		$this->_menuColumns = [];
+		foreach ($slots as $n => $i) {
+			$key = $order[$n];
+			$column = $keyed[$key];
+			$column->visible = !isset($hidden[$key]);
+			$this->_menuColumns[] = [
+				'key' => $key,
+				'label' => $this->columnLabel($column),
+				'visible' => $column->visible,
+			];
+			if ($column->visible) {
+				$columns[$i] = $column;
+			} else {
+				unset($columns[$i]);
+			}
+		}
+
+		$this->columns = array_values($columns);
+	}
+
+	/**
+	 * @param \yii\grid\DataColumn $column
+	 * @return string the plain text label of the column: its `label`, or the attribute label of the model.
+	 */
+	protected function columnLabel($column)
+	{
+		if ($column->label !== null) {
+			return $column->label;
+		}
+
+		$model = null;
+		if ($this->filterModel instanceof Model) {
+			$model = $this->filterModel;
+		} elseif ($this->dataProvider instanceof \yii\data\ActiveDataProvider && $this->dataProvider->query instanceof \yii\db\ActiveQueryInterface) {
+			/* @var $modelClass \yii\base\Model */
+			$modelClass = $this->dataProvider->query->modelClass;
+			$model = $modelClass::instance();
+		} else {
+			$models = $this->dataProvider->getModels();
+			if (($first = reset($models)) instanceof Model) {
+				$model = $first;
+			}
+		}
+
+		return $model !== null ? $model->getAttributeLabel($column->attribute) : Inflector::camel2words($column->attribute);
+	}
+
+	/**
+	 * @return array|null the [[\yii\bootstrap\Button]] config of the "Reset" icon button, or null when there is nothing to reset.
+	 * The button posts the reset to the page through `yii.js` (`data-method`), then the page opens without the state.
+	 */
+	protected function resetButtonConfig()
+	{
+		if (!$this->resetButton || !$this->rememberState || empty($this->_state)) {
+			return null;
+		}
+
+		$title = Yii::t('xpbl4/grid', 'Reset filters, sort and page');
+
+		return [
+			'tagName' => 'a',
+			'label' => Html::tag('span', '', ['class' => 'glyphicon glyphicon-repeat', 'aria-hidden' => 'true']),
+			'encodeLabel' => false,
+			'options' => [
+				'href' => Url::current(),
+				'class' => 'btn-default btn-sm grid-reset',
+				'title' => $title,
+				'aria-label' => $title,
+				'data-method' => 'post',
+				'data-params' => [$this->resetParam() => 1],
+			],
+		];
+	}
+
+	/**
+	 * Renders the "Reset" icon button alone. With the "Columns" menu it is rendered in the menu's button group.
+	 * @return string
+	 */
+	public function renderReset()
+	{
+		if ($this->columnsMenu && !empty($this->_menuColumns)) {
+			return '';
+		}
+
+		$button = $this->resetButtonConfig();
+		if ($button === null) {
+			return '';
+		}
+
+		return \yii\bootstrap\ButtonGroup::widget([
+			'buttons' => [$button],
+			'options' => ['class' => 'grid-buttons'],
+		]);
+	}
+
+	/**
+	 * Renders the "Columns" menu ([[\yii\bootstrap\ButtonDropdown]]) and the "Reset" icon button in one [[\yii\bootstrap\ButtonGroup]].
+	 * @return string
+	 */
+	public function renderColumnsMenu()
+	{
+		if (!$this->columnsMenu || empty($this->_menuColumns)) {
+			return '';
+		}
+
+		$items = [];
+		foreach ($this->_menuColumns as $column) {
+			$items[] = Html::tag('li',
+				Html::tag('span', '', ['class' => 'grid-columns-handle glyphicon glyphicon-menu-hamburger', 'title' => Yii::t('xpbl4/grid', 'Drag to reorder')]) .
+				Html::tag('label', Html::checkbox('', $column['visible'], ['value' => $column['key']]) . ' ' . Html::encode($column['label'])),
+				['data-key' => $column['key']]
+			);
+		}
+		$items[] = Html::tag('li',
+			Html::button(Yii::t('xpbl4/grid', 'Apply'), ['class' => 'btn btn-primary btn-xs', 'data-action' => 'apply']) . ' ' .
+			Html::button(Yii::t('xpbl4/grid', 'Reset'), ['class' => 'btn btn-default btn-xs', 'data-action' => 'reset', 'title' => Yii::t('xpbl4/grid', 'Show all columns in the default order')]),
+			['class' => 'grid-columns-actions']
+		);
+
+		$buttons = [
+			\yii\bootstrap\ButtonDropdown::widget([
+				'label' => Html::tag('span', '', ['class' => 'glyphicon glyphicon-th-list', 'aria-hidden' => 'true']) . ' ' . Yii::t('xpbl4/grid', 'Columns'),
+				'encodeLabel' => false,
+				'options' => ['class' => 'btn-default btn-sm'],
+				'dropdown' => [
+					'items' => $items,
+					'options' => ['class' => 'dropdown-menu-right grid-columns-list'],
+				],
+			]),
+		];
+		if (($reset = $this->resetButtonConfig()) !== null) {
+			$buttons[] = $reset;
+		}
+
+		return \yii\bootstrap\ButtonGroup::widget([
+			'buttons' => $buttons,
+			'options' => ['class' => 'grid-buttons grid-columns-menu'],
+		]);
 	}
 
 
@@ -268,6 +684,10 @@ LAYOUT;
 				return $this->renderButtons();
 			case '{entries}':
 				return $this->renderEntries();
+			case '{reset}':
+				return $this->renderReset();
+			case '{columns}':
+				return $this->renderColumnsMenu();
 			default:
 				return parent::renderSection($name);
 		}

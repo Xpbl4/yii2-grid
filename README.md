@@ -55,6 +55,53 @@ The following functionalities have been added/enhanced:
 	- [[ERROR_POS_TOOLTIP]]: the errors will be displayed in tooltip of each column's filter input.
 
 
+### Remembered filters, sort and page
+
+`'rememberState' => true` keeps the grid state in the session: the filters, the sort, the page and the page
+size, per route and grid ID. When the page is opened without any of them (from the menu, for example), the grid
+applies the remembered state itself. The filters take part only when `filterModel` has a `search($params)` method
+that returns the data provider (as Gii search models do): the grid calls it again with the remembered filters.
+Without it only the sort, the page and the page size are remembered. A state is saved after the grid has been
+rendered, so a filter that fails is not remembered.
+
+`'resetButton' => true` shows a "Reset" icon button in the toolbar while there is a state. It posts the reset
+to the page through `yii.js` (`data-method`), then the page opens without the state.
+
+### Column settings per user
+
+`'columnsMenu' => true` on the grid shows a "Columns" menu in the toolbar (`yii\bootstrap\ButtonDropdown`,
+with the "Reset" icon button in one `yii\bootstrap\ButtonGroup`): show or hide data columns and drag them into
+a new order. Data columns with an attribute take part, keyed by the attribute; other columns keep their places.
+At least one column stays visible. A hidden column gets `visible = false`, and its filter is removed from
+the URL and the remembered state. The menu posts the settings to the grid's own page through `yii.js`; the grid
+saves them and reloads the page, so no controller action is needed. The settings are kept under the grid ID
+(`models\GridSetting`): in the table `{{%user_grid_setting}}` for a logged-in user when the table exists,
+otherwise in a browser cookie. The grid's own `columns` are the default and are not stored ("Reset" in the menu
+removes the user's settings).
+
+```php
+// console config: the table, if the settings should be kept in the database
+'controllerMap' => [
+    'migrate' => [
+        'class' => \yii\console\controllers\MigrateController::class,
+        'migrationPath' => ['@app/migrations', '@xpbl4/grid/migrations'],
+    ],
+],
+// or once: yii migrate --migrationPath=@xpbl4/grid/migrations
+
+// view
+echo GridView::widget([
+    'id' => 'office-grid-view',
+    'rememberState' => true,
+    'resetButton' => true,
+    'columnsMenu' => true,
+    // ...
+]);
+```
+
+The toolbar layout has `{reset}` and `{columns}`; a custom `layout` without `{toolbar}` hides them.
+Messages use the `xpbl4/grid` category (registered by the grid unless the application configures it).
+
 ## Contributing
 
 Please see [CONTRIBUTING](CONTRIBUTING.md) for details.
