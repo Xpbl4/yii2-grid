@@ -64,13 +64,12 @@ that returns the data provider (as Gii search models do): the grid calls it agai
 Without it only the sort, the page and the page size are remembered. A state is saved after the grid has been
 rendered, so a filter that fails is not remembered.
 
-`'resetButton' => true` shows a "Reset" icon button in the toolbar while there is a state. It posts the reset
+`'resetButton' => true` shows a "Reset" button in the toolbar while there is a state. It posts the reset
 to the page through `yii.js` (`data-method`), then the page opens without the state.
 
 ### Column settings per user
 
-`'columnsMenu' => true` on the grid shows a "Columns" menu in the toolbar (`yii\bootstrap\ButtonDropdown`,
-with the "Reset" icon button in one `yii\bootstrap\ButtonGroup`): show or hide data columns and drag them into
+`'columnsMenu' => true` on the grid shows a "Columns" menu in the toolbar (`yii\bootstrap\ButtonDropdown`): show or hide data columns and drag them into
 a new order. Data columns with an attribute take part, keyed by the attribute; other columns keep their places.
 At least one column stays visible. A hidden column gets `visible = false`, and its filter is removed from
 the URL and the remembered state. The menu posts the settings to the grid's own page through `yii.js`; the grid
@@ -99,7 +98,32 @@ echo GridView::widget([
 ]);
 ```
 
-The toolbar layout has `{reset}` and `{columns}`; a custom `layout` without `{toolbar}` hides them.
+### Export
+
+`'exportMenu' => true` shows an "Export" menu in the toolbar (`yii\bootstrap\ButtonDropdown`): "Excel (xlsx)"
+and "CSV". A menu item opens the grid's own page with `<grid id>-export=<format>`; the grid sends the file and
+ends the request, so no controller action is needed. The file has the grid's current filters and sort (the
+remembered state too), the data columns the grid shows (after the user's column settings), and all pages. A
+cell gets its type from the column `format`: `date`, `datetime` and `time` become Excel dates (`yyyy-mm-dd`,
+`yyyy-mm-dd hh:mm`, `hh:mm:ss`), `integer` and `decimal` numbers, `boolean` TRUE/FALSE, and an `int` or `float`
+value of a `text` column (an integer column of an ActiveRecord) a number. Other cells are the text the grid shows,
+written as text (a value that starts with `=` is not a formula).
+
+The xlsx file is formatted: the page title in the first row (merged across the table); the header bold on a grey
+fill, frozen, with the Excel auto filter; the footer row (totals) of the grid when `showFooter` is on, bold on a
+grey fill. A column width comes from `width: Npx` in the column's `headerOptions` style; other columns fit their
+content. The CSV file has the header and the data rows only. The file is named after the page title, or
+the grid ID. It requires `xpbl4/yii2-export`.
+
+`'importUrl' => ['import']` shows an "Import" button in one `yii\bootstrap\ButtonGroup` with the "Export" menu.
+It opens the import page in a modal dialog (`data-toggle="modal-dialog"` of `xpbl4\assets\DialogAsset`).
+
+### Toolbar
+
+The default `toolbarLayout` is `{columns} {export} {buttons}` on the left and `{reset} {entries}` on the right
+(`{export}` is the "Export" and "Import" group). The texts of the "Columns", "Export", "Import" and "Reset"
+buttons are hidden on small screens (`hidden-xs hidden-sm`, below 992px); the icons stay. A custom `layout`
+without `{toolbar}` hides the toolbar.
 Messages use the `xpbl4/grid` category (registered by the grid unless the application configures it).
 
 ## Contributing

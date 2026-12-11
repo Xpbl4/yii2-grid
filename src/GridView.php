@@ -19,6 +19,7 @@ use yii\helpers\Inflector;
 use yii\helpers\Json;
 use yii\helpers\Url;
 use xpbl4\grid\models\GridSetting;
+use xpbl4\export\TableWriter;
 
 /**
  * The GridView widget is used to display data in a grid.
@@ -164,7 +165,7 @@ LAYOUT;
 	 * @var array the HTML attributes for the buttons container tag.
 	 * @see \yii\helpers\Html::renderTagAttributes() for details on how attributes are being rendered.
 	 */
-	public $toolbarLayout = '<div class="pull-left">{buttons}</div><div class="pull-right form-inline">{reset} {columns} {entries}</div>';
+	public $toolbarLayout = '<div class="pull-left">{columns} {export} {buttons}</div><div class="pull-right form-inline">{reset} {entries}</div>';
 
 	/**
 	 * @var bool whether to remember the grid state in the session: the filters, the sort, the page and the page size.
@@ -175,7 +176,7 @@ LAYOUT;
 	public $rememberState = false;
 
 	/**
-	 * @var bool whether to show the "Reset" icon button while there is a remembered state (see [[rememberState]]).
+	 * @var bool whether to show the "Reset" button while there is a remembered state (see [[rememberState]]).
 	 */
 	public $resetButton = false;
 
@@ -185,6 +186,20 @@ LAYOUT;
 	 * ([[models\GridSetting]]).
 	 */
 	public $columnsMenu = false;
+
+	/**
+	 * @var bool whether to show the "Export" menu: the grid data as an xlsx or csv file, with the current filters,
+	 * sort and visible data columns, all pages. The menu opens the grid's own page with the format; the cells are
+	 * the text the grid shows. Requires `xpbl4/yii2-export`.
+	 */
+	public $exportMenu = false;
+
+	/**
+	 * @var array|string|null the URL of the import page. When set, an "Import" button is shown in one group with
+	 * the "Export" menu; it opens the page in a modal dialog (`data-toggle="modal-dialog"` of
+	 * [[\xpbl4\assets\DialogAsset]]).
+	 */
+	public $importUrl;
 
 	/**
 	 * @var array the grid state of the current request (see [[rememberState]]).
@@ -214,6 +229,10 @@ LAYOUT;
 
 		if ($this->rememberState) {
 			$this->restoreState();
+		}
+
+		if ($this->exportMenu) {
+			$this->export();
 		}
 
 		if (($pagination = $this->dataProvider->getPagination()) !== false) {
@@ -360,7 +379,7 @@ LAYOUT;
 	}
 
 	/**
-	 * @return string the name of the post parameter of the "Reset" icon button.
+	 * @return string the name of the post parameter of the "Reset" button.
 	 */
 	protected function resetParam()
 	{
@@ -373,6 +392,236 @@ LAYOUT;
 	protected function columnsParam()
 	{
 		return $this->options['id'] . '-columns';
+	}
+
+	/**
+	 * @return string the name of the query parameter of the "Export" menu.
+	 */
+	protected function exportParam()
+	{
+		return $this->options['id'] . '-export';
+	}
+
+	/**
+	 * Sends the grid data as a file when the page is opened from the "Export" menu, and ends the request.
+	 * The data columns that the grid shows take part, except the drag handle ([[PriorityColumn]]), all pages.
+	 * A cell gets its type from the column `format` (see [[exportCell()]]); an empty value is an empty cell.
+	 * The file has the page title above the table, the footer row (totals) when [[showFooter]] is on, and the
+	 * column widths set in the grid (see [[exportWidth()]]).
+	 * @throws InvalidConfigException if `xpbl4/yii2-export` is not installed
+	 */
+	protected function export()
+	{
+		if (!class_exists(TableWriter::class)) {
+			throw new InvalidConfigException('The "exportMenu" property requires xpbl4/yii2-export.');
+		}
+
+		$model = DynamicModel::validateData(
+			['format' => Yii::$app->getRequest()->get($this->exportParam())],
+			[['format', 'required'], ['format', 'in', 'range' => array_keys(TableWriter::formats())]]
+		);
+		if ($model->hasErrors()) {
+			return;
+		}
+
+		$columns = array_filter($this->columns, function ($column) {
+			return $column instanceof \yii\grid\DataColumn && !$column instanceof PriorityColumn;
+		});
+		$this->formatter->nullDisplay = '';
+		$text = function ($html) {
+			return trim(html_entity_decode(strip_tags($html), ENT_QUOTES | ENT_HTML5, Yii::$app->charset));
+		};
+
+		$header = [];
+		$footer = [];
+		$widths = [];
+		foreach (array_values($columns) as $i => $column) {
+			$header[] = $text($column->renderHeaderCell());
+			if ($this->showFooter) {
+				$value = $text($column->renderFooterCell());
+				$footer[] = is_numeric($value) ? $value + 0 : $value;
+			}
+			if (($width = $this->exportWidth($column)) !== null) {
+				$widths[$i] = $width;
+			}
+		}
+
+		$rows = [];
+
+		$this->dataProvider->setPagination(false);
+		$this->dataProvider->prepare(true);
+		$keys = $this->dataProvider->getKeys();
+		foreach (array_values($this->dataProvider->getModels()) as $index => $data) {
+			$row = [];
+			foreach ($columns as $column) {
+				$row[] = $this->exportCell($column, $data, $keys[$index], $index, $text);
+			}
+			$rows[] = $row;
+		}
+
+		$name = $this->getView()->title ? Inflector::slug($this->getView()->title) : $this->options['id'];
+		$writer = new TableWriter([
+			'format' => $model->format,
+			'title' => $this->getView()->title,
+			'header' => $header,
+			'rows' => $rows,
+			'footer' => $footer,
+			'columnWidths' => $widths,
+		]);
+
+		$response = Yii::$app->getResponse();
+		$response->clearOutputBuffers();
+		$writer->send($name . '.' . $model->format);
+		Yii::$app->end();
+	}
+
+	/**
+	 * @param \yii\grid\DataColumn $column
+	 * @return float|null the Excel width (characters) of the column from the `width: Npx` style of its
+	 * `headerOptions`, or null to fit the content
+	 */
+	protected function exportWidth($column)
+	{
+		$style = isset($column->headerOptions['style']) ? $column->headerOptions['style'] : '';
+		if (is_array($style)) {
+			$style = Html::cssStyleFromArray($style);
+		}
+		if (!preg_match('/(?:^|;)\s*width\s*:\s*(\d+(?:\.\d+)?)px/i', (string)$style, $matches)) {
+			return null;
+		}
+
+		// Excel measures a column in characters of 7px plus 5px of padding
+		return round(max((float)$matches[1] - 5, 7) / 7, 2);
+	}
+
+	/**
+	 * Returns the export value of a data cell by the column `format`:
+	 *
+	 * - `date`, `datetime`, `time`: an Excel date (`yyyy-mm-dd`, `yyyy-mm-dd hh:mm`, `hh:mm:ss`); the formatter
+	 *   converts the value with its time zones;
+	 * - `integer`, `decimal`: a number;
+	 * - `boolean`: TRUE or FALSE;
+	 * - `text` with an `int` or `float` value (an integer column of an ActiveRecord): a number;
+	 * - other formats, a column with `content`, or a value that does not fit: the text the grid shows.
+	 *
+	 * @param \yii\grid\DataColumn $column
+	 * @param mixed $model
+	 * @param mixed $key
+	 * @param int $index
+	 * @param callable $text converts the cell HTML to plain text
+	 * @return mixed the cell value for [[TableWriter]]
+	 */
+	protected function exportCell($column, $model, $key, $index, $text)
+	{
+		if ($column->content !== null) {
+			return $text($column->renderDataCell($model, $key, $index));
+		}
+		$value = $column->getDataCellValue($model, $key, $index);
+		if ($value === null) {
+			return null;
+		}
+
+		$format = is_array($column->format) ? reset($column->format) : $column->format;
+
+		$formatter = $this->formatter;
+		switch ($format) {
+			case 'date':
+			case 'datetime':
+			case 'time':
+				$patterns = [
+					'date' => ['php:Y-m-d', 'Y-m-d', 'yyyy-mm-dd'],
+					'datetime' => ['php:Y-m-d H:i:s', 'Y-m-d H:i:s', 'yyyy-mm-dd hh:mm'],
+					'time' => ['php:H:i:s', 'H:i:s', 'hh:mm:ss'],
+				];
+				list($pattern, $phpFormat, $numberFormat) = $patterns[$format];
+				try {
+					$method = 'as' . ucfirst($format);
+					$date = \DateTime::createFromFormat('!' . $phpFormat, $formatter->$method($value, $pattern));
+				} catch (\Exception $e) {
+					$date = false;
+				}
+				if ($date !== false) {
+					return ['value' => $date, 'numberFormat' => $numberFormat];
+				}
+				break;
+			case 'integer':
+				if (is_numeric($value)) {
+					return (int)$value;
+				}
+				break;
+			case 'decimal':
+				if (is_numeric($value)) {
+					return (float)$value;
+				}
+				break;
+			case 'boolean':
+				return (bool)$value;
+			case 'text':
+				// A number typecast by the model (an integer column) stays a number
+				if (is_int($value) || is_float($value)) {
+					return $value;
+				}
+				break;
+		}
+
+		return $text($column->renderDataCell($model, $key, $index));
+	}
+
+	/**
+	 * Renders the "Export" menu ([[\yii\bootstrap\ButtonDropdown]]: links to the grid's own page with the format)
+	 * and the "Import" button (see [[importUrl]]) in one [[\yii\bootstrap\ButtonGroup]].
+	 * @return string
+	 */
+	public function renderExportMenu()
+	{
+		$buttons = [];
+		if ($this->exportMenu) {
+			$labels = [
+				TableWriter::FORMAT_XLSX => 'Excel (xlsx)',
+				TableWriter::FORMAT_CSV => 'CSV',
+			];
+			$items = [];
+			foreach ($labels as $format => $label) {
+				$items[] = [
+					'label' => $label,
+					'url' => Url::current([$this->exportParam() => $format]),
+					'linkOptions' => ['data-pjax' => 0],
+				];
+			}
+
+			$buttons[] = \yii\bootstrap\ButtonDropdown::widget([
+				'label' => $this->buttonLabel('export', Yii::t('xpbl4/grid', 'Export')),
+				'encodeLabel' => false,
+				'options' => ['class' => 'btn-default btn-sm'],
+				'containerOptions' => ['class' => 'grid-export-menu'],
+				'dropdown' => ['items' => $items],
+			]);
+		}
+		if ($this->importUrl !== null) {
+			\xpbl4\assets\DialogAsset::register($this->getView());
+			$title = $this->getView()->title;
+			$buttons[] = [
+				'tagName' => 'a',
+				'label' => $this->buttonLabel('import', Yii::t('xpbl4/grid', 'Import')),
+				'encodeLabel' => false,
+				'options' => [
+					'href' => Url::to($this->importUrl),
+					'class' => 'btn-default btn-sm grid-import',
+					'data-toggle' => 'modal-dialog',
+					'data-size' => 'modal-lg',
+					'data-title' => $title ? Yii::t('xpbl4/grid', 'Import {title}', ['title' => $title]) : Yii::t('xpbl4/grid', 'Import'),
+					'data-pjax' => 0,
+				],
+			];
+		}
+		if (empty($buttons)) {
+			return '';
+		}
+
+		return \yii\bootstrap\ButtonGroup::widget([
+			'buttons' => $buttons,
+			'options' => ['class' => 'grid-export-import'],
+		]);
 	}
 
 	/**
@@ -506,55 +755,43 @@ LAYOUT;
 	}
 
 	/**
-	 * @return array|null the [[\yii\bootstrap\Button]] config of the "Reset" icon button, or null when there is nothing to reset.
-	 * The button posts the reset to the page through `yii.js` (`data-method`), then the page opens without the state.
+	 * @param string $icon the glyphicon name
+	 * @param string $label the button text
+	 * @return string the button label: the icon and the text, which is hidden on small screens
 	 */
-	protected function resetButtonConfig()
+	protected function buttonLabel($icon, $label)
 	{
-		if (!$this->resetButton || !$this->rememberState || empty($this->_state)) {
-			return null;
-		}
-
-		$title = Yii::t('xpbl4/grid', 'Reset filters, sort and page');
-
-		return [
-			'tagName' => 'a',
-			'label' => Html::tag('span', '', ['class' => 'glyphicon glyphicon-repeat', 'aria-hidden' => 'true']),
-			'encodeLabel' => false,
-			'options' => [
-				'href' => Url::current(),
-				'class' => 'btn-default btn-sm grid-reset',
-				'title' => $title,
-				'aria-label' => $title,
-				'data-method' => 'post',
-				'data-params' => [$this->resetParam() => 1],
-			],
-		];
+		return Html::tag('span', '', ['class' => 'glyphicon glyphicon-' . $icon, 'aria-hidden' => 'true']) . ' ' .
+			Html::tag('span', $label, ['class' => 'hidden-xs hidden-sm']);
 	}
 
 	/**
-	 * Renders the "Reset" icon button alone. With the "Columns" menu it is rendered in the menu's button group.
+	 * Renders the "Reset" button while there is a remembered state.
+	 * The button posts the reset to the page through `yii.js` (`data-method`), then the page opens without the state.
 	 * @return string
 	 */
 	public function renderReset()
 	{
-		if ($this->columnsMenu && !empty($this->_menuColumns)) {
+		if (!$this->resetButton || !$this->rememberState || empty($this->_state)) {
 			return '';
 		}
 
-		$button = $this->resetButtonConfig();
-		if ($button === null) {
-			return '';
-		}
-
-		return \yii\bootstrap\ButtonGroup::widget([
-			'buttons' => [$button],
-			'options' => ['class' => 'grid-buttons'],
+		return \yii\bootstrap\Button::widget([
+			'tagName' => 'a',
+			'label' => $this->buttonLabel('repeat', Yii::t('xpbl4/grid', 'Reset')),
+			'encodeLabel' => false,
+			'options' => [
+				'href' => Url::current(),
+				'class' => 'btn-default btn-sm grid-reset',
+				'title' => Yii::t('xpbl4/grid', 'Reset filters, sort and page'),
+				'data-method' => 'post',
+				'data-params' => [$this->resetParam() => 1],
+			],
 		]);
 	}
 
 	/**
-	 * Renders the "Columns" menu ([[\yii\bootstrap\ButtonDropdown]]) and the "Reset" icon button in one [[\yii\bootstrap\ButtonGroup]].
+	 * Renders the "Columns" menu ([[\yii\bootstrap\ButtonDropdown]]).
 	 * @return string
 	 */
 	public function renderColumnsMenu()
@@ -577,24 +814,15 @@ LAYOUT;
 			['class' => 'grid-columns-actions']
 		);
 
-		$buttons = [
-			\yii\bootstrap\ButtonDropdown::widget([
-				'label' => Html::tag('span', '', ['class' => 'glyphicon glyphicon-th-list', 'aria-hidden' => 'true']) . ' ' . Yii::t('xpbl4/grid', 'Columns'),
-				'encodeLabel' => false,
-				'options' => ['class' => 'btn-default btn-sm'],
-				'dropdown' => [
-					'items' => $items,
-					'options' => ['class' => 'dropdown-menu-right grid-columns-list'],
-				],
-			]),
-		];
-		if (($reset = $this->resetButtonConfig()) !== null) {
-			$buttons[] = $reset;
-		}
-
-		return \yii\bootstrap\ButtonGroup::widget([
-			'buttons' => $buttons,
-			'options' => ['class' => 'grid-buttons grid-columns-menu'],
+		return \yii\bootstrap\ButtonDropdown::widget([
+			'label' => $this->buttonLabel('th-list', Yii::t('xpbl4/grid', 'Columns')),
+			'encodeLabel' => false,
+			'options' => ['class' => 'btn-default btn-sm'],
+			'containerOptions' => ['class' => 'grid-columns-menu'],
+			'dropdown' => [
+				'items' => $items,
+				'options' => ['class' => 'grid-columns-list'],
+			],
 		]);
 	}
 
@@ -688,6 +916,8 @@ LAYOUT;
 				return $this->renderReset();
 			case '{columns}':
 				return $this->renderColumnsMenu();
+			case '{export}':
+				return $this->renderExportMenu();
 			default:
 				return parent::renderSection($name);
 		}

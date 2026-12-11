@@ -28,7 +28,8 @@
     "xpbl4/yii2-assets": "*"
   },
   "suggest": {
-    "xpbl4/yii2-date-widget": "Date and date range filters (DataColumnFilter::FILTER_DATE, FILTER_DATE_RANGE)"
+    "xpbl4/yii2-date-widget": "Date and date range filters (DataColumnFilter::FILTER_DATE, FILTER_DATE_RANGE)",
+    "xpbl4/yii2-export": "The \"Export\" menu (GridView::$exportMenu)"
   },
   "autoload": {
     "psr-4": {
